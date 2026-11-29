@@ -8,6 +8,21 @@ use std::path::Path;
 
 const DEFAULT_SECRET: &[&str] = &["**/.env", "**/.env.*", "**/*.pem", "**/*.key"];
 
+fn is_protected_codesetu_dir(normalized: &str) -> bool {
+    normalized
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".codesetu"))
+}
+
+fn is_protected_codesetu_toml(normalized: &str) -> bool {
+    normalized.eq_ignore_ascii_case("codesetu.toml")
+        || normalized
+            .rsplit('/')
+            .next()
+            .map(|name| name.eq_ignore_ascii_case("codesetu.toml"))
+            .unwrap_or(false)
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct RulesFile {
     #[serde(default)]
@@ -100,6 +115,14 @@ impl SyncRules {
 
     pub fn zone(&self, rel: &str) -> PathZone {
         let normalized = normalize_rel(rel);
+        // Protect CodeSetu policy files so an untrusted source tree can never
+        // overwrite local ignore rules or zone policy (SEC-03).
+        if is_protected_codesetu_dir(&normalized) {
+            return PathZone::Ignored;
+        }
+        if is_protected_codesetu_toml(&normalized) {
+            return PathZone::IntranetOnly;
+        }
         if self.ignore.is_match(&normalized) {
             return PathZone::Ignored;
         }
@@ -127,14 +150,16 @@ impl SyncRules {
         let name = Path::new(rel_dir)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_ascii_lowercase();
         matches!(
-            name,
+            name.as_str(),
             "node_modules"
                 | "dist"
                 | "build"
                 | "target"
                 | ".git"
+                | ".codesetu"
                 | "__pycache__"
                 | ".venv"
                 | "venv"
@@ -194,6 +219,24 @@ mod tests {
             assert_eq!(rules.zone("deploy/intra/a.yml"), PathZone::IntranetOnly);
             assert_eq!(rules.zone("deploy/cloud/b.yml"), PathZone::InternetOnly);
             assert_eq!(rules.zone("tmp/x"), PathZone::Ignored);
+        });
+    }
+
+    #[test]
+    fn protects_codesetu_config_and_matches_case_insensitively() {
+        let dir = tempdir().unwrap();
+        crate::engine::paths::with_test_data_dir(&dir.path().join("data"), || {
+            let rules = SyncRules::load(dir.path());
+            assert_eq!(rules.zone("codesetu.toml"), PathZone::IntranetOnly);
+            assert_eq!(rules.zone("CODESETU.TOML"), PathZone::IntranetOnly);
+            assert_eq!(rules.zone(".codesetu/ignore-rules.json"), PathZone::Ignored);
+            assert_eq!(rules.zone(".CODESETU/ignore-rules.json"), PathZone::Ignored);
+            assert_eq!(rules.zone(".ENV"), PathZone::ParkedSecret);
+            assert_eq!(rules.zone("certs/PROD.PEM"), PathZone::ParkedSecret);
+            assert_eq!(rules.zone("keys/SIGN.KEY"), PathZone::ParkedSecret);
+            assert_eq!(rules.zone("web/NODE_MODULES/a.js"), PathZone::Ignored);
+            assert!(rules.should_skip_dir(".CODESETU"));
+            assert!(rules.should_skip_dir("NODE_MODULES"));
         });
     }
 }

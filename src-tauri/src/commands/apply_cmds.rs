@@ -1,12 +1,32 @@
+use crate::engine::paths::normalize_rel_path;
 use crate::engine::{
     apply_plan, file_diff, load_snapshot, preview_apply, recover_incomplete, undo_last,
-    ApplyPreview, ApplyReport, Decision, FileDiff, FileRow,
+    ApplyPreview, ApplyReport, ChangeClass, Decision, FileDiff, FileRow,
 };
 use crate::session::{ensure_ignore_fresh, AppState};
 use tauri::State;
 
+pub(crate) fn verify_delete_ack(deletes: u64, delete_ack: Option<&str>) -> Result<(), String> {
+    if deletes == 0 {
+        return Ok(());
+    }
+    let ok = delete_ack
+        .map(|s| s.trim().eq_ignore_ascii_case("DELETE"))
+        .unwrap_or(false);
+    if !ok {
+        return Err(format!(
+            "Applying {deletes} local deletion(s) requires typing DELETE to confirm."
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn recover_journals() -> Result<Vec<ApplyReport>, String> {
+pub fn recover_journals(state: State<AppState>) -> Result<Vec<ApplyReport>, String> {
+    let _guard = state.apply_lock.try_lock().ok_or_else(|| {
+        "An apply or undo is currently in progress. Wait for it to finish before recovering."
+            .to_string()
+    })?;
     recover_incomplete()
 }
 
@@ -41,6 +61,12 @@ pub fn update_decisions(
     ensure_ignore_fresh(session, epoch)?;
     let map: std::collections::HashMap<_, _> = updates.into_iter().collect();
     for row in &mut session.rows {
+        if matches!(
+            row.class,
+            ChangeClass::IntranetOnly | ChangeClass::InternetOnly | ChangeClass::ParkedSecret
+        ) {
+            continue;
+        }
         if let Some(d) = map.get(&row.id) {
             row.decision = d.clone();
         }
@@ -71,14 +97,14 @@ pub fn set_all_needs_you(
         only_ids.map(|ids| ids.into_iter().collect());
     for row in &mut session.rows {
         let in_scope = match &filter {
-            None => matches!(row.class, crate::engine::ChangeClass::NeedsYou),
+            None => matches!(row.class, ChangeClass::NeedsYou),
             Some(ids) => {
                 ids.contains(&row.id)
                     && !matches!(
                         row.class,
-                        crate::engine::ChangeClass::IntranetOnly
-                            | crate::engine::ChangeClass::InternetOnly
-                            | crate::engine::ChangeClass::ParkedSecret
+                        ChangeClass::IntranetOnly
+                            | ChangeClass::InternetOnly
+                            | ChangeClass::ParkedSecret
                     )
             }
         };
@@ -94,11 +120,12 @@ pub fn execute_apply(
     session_id: String,
     confirm_destructive: bool,
     only_ids: Option<Vec<String>>,
+    delete_ack: Option<String>,
     state: State<AppState>,
 ) -> Result<ApplyReport, String> {
     let _guard = state.apply_lock.lock();
     let epoch = state.ignore_epoch();
-    let (this_pc, brought_over, rows) = {
+    let (this_pc, brought_over, rows, first_sync) = {
         let sessions = state.sessions.lock();
         let session = sessions
             .get(&session_id)
@@ -108,8 +135,11 @@ pub fn execute_apply(
             session.this_pc.clone(),
             session.brought_over.clone(),
             session.rows.clone(),
+            session.first_sync,
         )
     };
+    let preview = preview_apply(&rows, first_sync, only_ids.as_deref());
+    verify_delete_ack(preview.deletes, delete_ack.as_deref())?;
     let snapshot = load_snapshot(&this_pc, &brought_over);
     apply_plan(
         &this_pc,
@@ -129,6 +159,15 @@ pub fn undo_apply(state: State<AppState>) -> Result<ApplyReport, String> {
     undo_last()
 }
 
+/// Verify `rel_path` belongs to `rows` (blocks reading ignored/unscanned files like `.git/config`).
+pub(crate) fn authorize_diff_rel_path(rows: &[FileRow], rel_path: &str) -> Result<String, String> {
+    let normalized = normalize_rel_path(rel_path)?;
+    if !rows.iter().any(|r| r.rel_path == normalized) {
+        return Err("Requested file is not part of the current scan session.".into());
+    }
+    Ok(normalized)
+}
+
 #[tauri::command]
 pub fn get_file_diff(
     session_id: String,
@@ -139,9 +178,51 @@ pub fn get_file_diff(
     let session = sessions
         .get(&session_id)
         .ok_or_else(|| "Session expired. Run a new scan.".to_string())?;
+    let authorized = authorize_diff_rel_path(&session.rows, &rel_path)?;
     Ok(file_diff(
         &session.this_pc,
         &session.brought_over,
-        &rel_path,
+        &authorized,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{FileKind, PathZone};
+
+    fn sample_row(rel: &str) -> FileRow {
+        FileRow {
+            id: "1".into(),
+            rel_path: rel.into(),
+            group: "src".into(),
+            class: ChangeClass::NeedsYou,
+            decision: Decision::Skip,
+            zone: PathZone::Shared,
+            kind: FileKind::Text,
+            this_size: Some(10),
+            brought_size: Some(10),
+            this_hash: None,
+            brought_hash: None,
+            moved_from: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn get_file_diff_rejects_unscanned_and_ignored_paths() {
+        let rows = vec![sample_row("src/app.ts")];
+        assert!(authorize_diff_rel_path(&rows, "src/app.ts").is_ok());
+        assert!(authorize_diff_rel_path(&rows, ".git/config").is_err());
+        assert!(authorize_diff_rel_path(&rows, "../outside.txt").is_err());
+    }
+
+    #[test]
+    fn verify_delete_ack_requires_delete_keyword() {
+        assert!(verify_delete_ack(0, None).is_ok());
+        assert!(verify_delete_ack(1, None).is_err());
+        assert!(verify_delete_ack(1, Some("yes")).is_err());
+        assert!(verify_delete_ack(1, Some("DELETE")).is_ok());
+        assert!(verify_delete_ack(2, Some(" delete ")).is_ok());
+    }
 }

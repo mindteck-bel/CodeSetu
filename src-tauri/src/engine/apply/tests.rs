@@ -667,3 +667,190 @@ fn selective_apply_only_mutates_selected_ids() {
         );
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_rejected_during_apply() {
+    use std::os::unix::fs::symlink;
+    with_data_dir(|data| {
+        let this_pc = data.join("intra");
+        let brought = data.join("inet");
+        let outside = data.join("outside");
+        fs::create_dir_all(&this_pc).unwrap();
+        fs::create_dir_all(brought.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim.txt"), b"keep-safe").unwrap();
+        fs::write(brought.join("sub/victim.txt"), b"pwned").unwrap();
+        // Plant symlink dir inside destination pointing outside root.
+        symlink(&outside, this_pc.join("sub")).unwrap();
+        let (bh, _) = hash_file(&brought.join("sub/victim.txt")).unwrap();
+        let rows = vec![row(
+            "sub/victim.txt",
+            ChangeClass::BringIn,
+            Decision::BringIn,
+            None,
+            Some(&bh),
+            None,
+        )];
+        let mut snap = Snapshot::default();
+        snap.this_pc = this_pc.display().to_string();
+        snap.brought_over = brought.display().to_string();
+        snap.generation = 1;
+        snap.files.insert("base.txt".into(), "1".into());
+        let report = apply_plan(
+            &this_pc, &brought, &rows, "sym-esc", snap, false, false, None,
+        )
+        .unwrap();
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "keep-safe"
+        );
+    });
+}
+
+#[test]
+fn post_scan_new_file_and_delete_drift_rejected() {
+    with_data_dir(|data| {
+        let this_pc = data.join("intra");
+        let brought = data.join("inet");
+        fs::create_dir_all(&this_pc).unwrap();
+        fs::create_dir_all(&brought).unwrap();
+
+        // Case 1: file did not exist at scan (this_hash = None), then appeared before apply.
+        fs::write(brought.join("new.txt"), b"from-src").unwrap();
+        fs::write(this_pc.join("new.txt"), b"created-after-scan").unwrap();
+        let (bh, _) = hash_file(&brought.join("new.txt")).unwrap();
+
+        // Case 2: DeletedBrought local file modified after scan.
+        fs::write(this_pc.join("del.txt"), b"modified-locally").unwrap();
+
+        let rows = vec![
+            row(
+                "new.txt",
+                ChangeClass::BringIn,
+                Decision::BringIn,
+                None,
+                Some(&bh),
+                None,
+            ),
+            row(
+                "del.txt",
+                ChangeClass::DeletedBrought,
+                Decision::BringIn,
+                Some("old-scan-hash"),
+                None,
+                None,
+            ),
+        ];
+        let mut snap = Snapshot::default();
+        snap.this_pc = this_pc.display().to_string();
+        snap.brought_over = brought.display().to_string();
+        snap.generation = 1;
+        snap.files.insert("del.txt".into(), "old-scan-hash".into());
+        let report = apply_plan(
+            &this_pc,
+            &brought,
+            &rows,
+            "toctou-drift",
+            snap,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.failed, 2);
+        assert_eq!(
+            fs::read_to_string(this_pc.join("new.txt")).unwrap(),
+            "created-after-scan"
+        );
+        assert_eq!(
+            fs::read_to_string(this_pc.join("del.txt")).unwrap(),
+            "modified-locally"
+        );
+    });
+}
+
+#[test]
+fn tampered_journal_and_latest_pointer_rejected() {
+    with_data_dir(|data| {
+        let this_pc = data.join("intra");
+        let outside = data.join("outside");
+        fs::create_dir_all(&this_pc).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(this_pc.join("app.txt"), b"important-live-data").unwrap();
+        fs::write(outside.join("secret.txt"), b"secret-outside").unwrap();
+
+        let jdir = super::journal::journal_dir();
+        fs::create_dir_all(&jdir).unwrap();
+
+        // 1. latest.txt traversal must be rejected.
+        fs::write(jdir.join("latest.txt"), "../escape").unwrap();
+        assert!(undo_last().is_err());
+
+        // 2. Journal whose backup_path points outside its backup directory must be rejected
+        // and must NOT overwrite or delete dest.
+        let sid = "tampered-sess";
+        let bdir = super::journal::backup_dir(sid);
+        fs::create_dir_all(&bdir).unwrap();
+        let journal = super::journal::Journal {
+            session_id: sid.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            this_pc: this_pc.display().to_string(),
+            brought_over: data.join("inet").display().to_string(),
+            pre_snapshot_path: Some(outside.join("secret.txt").display().to_string()),
+            status: super::journal::JournalStatus::Committed,
+            entries: vec![super::journal::JournalEntry {
+                rel_path: "app.txt".into(),
+                action: "copy".into(),
+                backup_path: Some(outside.join("secret.txt").display().to_string()),
+                previous_hash: None,
+                new_hash: None,
+                moved_from: None,
+                moved_from_backup: None,
+            }],
+        };
+        let jpath = super::journal::committed_path(sid);
+        fs::write(&jpath, serde_json::to_vec(&journal).unwrap()).unwrap();
+        fs::write(jdir.join("latest.txt"), sid).unwrap();
+
+        let report = undo_last().unwrap();
+        assert!(report.failed >= 1);
+        assert_eq!(
+            fs::read_to_string(this_pc.join("app.txt")).unwrap(),
+            "important-live-data"
+        );
+
+        // 3. Missing backup for an Overwrite entry must NOT delete dest.
+        let sid2 = "missing-bak-sess";
+        let bdir2 = super::journal::backup_dir(sid2);
+        fs::create_dir_all(&bdir2).unwrap();
+        let journal2 = super::journal::Journal {
+            session_id: sid2.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            this_pc: this_pc.display().to_string(),
+            brought_over: data.join("inet").display().to_string(),
+            pre_snapshot_path: None,
+            status: super::journal::JournalStatus::Committed,
+            entries: vec![super::journal::JournalEntry {
+                rel_path: "app.txt".into(),
+                action: "copy".into(),
+                backup_path: Some(bdir2.join("nonexistent.bak").display().to_string()),
+                previous_hash: None,
+                new_hash: None,
+                moved_from: None,
+                moved_from_backup: None,
+            }],
+        };
+        let jpath2 = super::journal::committed_path(sid2);
+        fs::write(&jpath2, serde_json::to_vec(&journal2).unwrap()).unwrap();
+        fs::write(jdir.join("latest.txt"), sid2).unwrap();
+
+        let report2 = undo_last().unwrap();
+        assert_eq!(report2.failed, 1);
+        assert_eq!(
+            fs::read_to_string(this_pc.join("app.txt")).unwrap(),
+            "important-live-data"
+        );
+    });
+}

@@ -3,15 +3,18 @@
 //! Records apply / undo / recover outcomes under the CodeSetu data directory.
 //! Never leaves the machine; no network.
 
-use crate::engine::paths::codesetu_data_dir;
+use crate::engine::fsutil::write_atomic_private;
+use crate::engine::paths::{codesetu_data_dir, ensure_private_dir, set_private_file_perms};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::OnceLock;
 
 const MAX_ENTRIES: usize = 200;
+const COMPACT_THRESHOLD_BYTES: u64 = 256 * 1024;
 
 fn history_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -40,21 +43,59 @@ pub struct HistoryEntry {
     pub message: Option<String>,
 }
 
-/// Append one history row. Best-effort; never panics callers.
+/// Append one history row and compact on disk when growth exceeds the threshold.
+/// Best-effort; never panics callers.
 pub fn record_event(entry: &HistoryEntry) {
     let _guard = history_lock().lock();
     let path = history_path();
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = ensure_private_dir(parent);
     }
     let line = match serde_json::to_string(entry) {
         Ok(s) => s,
         Err(_) => return,
     };
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        set_private_file_perms(&path);
         let _ = writeln!(f, "{line}");
         let _ = f.sync_all();
     }
+    // Compact on disk when the append-only log grows past the threshold.
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.len() > COMPACT_THRESHOLD_BYTES {
+            compact_unlocked(&path);
+        }
+    }
+}
+
+fn compact_unlocked(path: &std::path::Path) {
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let mut ring: VecDeque<String> = VecDeque::with_capacity(MAX_ENTRIES);
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if ring.len() == MAX_ENTRIES {
+            ring.pop_front();
+        }
+        ring.push_back(trimmed.to_string());
+    }
+    let mut out = String::new();
+    for line in ring {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let _ = write_atomic_private(path, out.as_bytes());
 }
 
 pub fn record_from_report(
@@ -85,23 +126,21 @@ pub fn list_recent(limit: usize) -> Vec<HistoryEntry> {
     let Ok(file) = fs::File::open(&path) else {
         return vec![];
     };
-    let mut entries = Vec::new();
+    let cap = limit.clamp(1, MAX_ENTRIES);
+    let mut ring: VecDeque<HistoryEntry> = VecDeque::with_capacity(cap);
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Ok(entry) = serde_json::from_str::<HistoryEntry>(trimmed) {
-            entries.push(entry);
+            if ring.len() == cap {
+                ring.pop_front();
+            }
+            ring.push_back(entry);
         }
     }
-    let cap = limit.clamp(1, MAX_ENTRIES);
-    let recent = if entries.len() > cap {
-        entries.split_off(entries.len() - cap)
-    } else {
-        entries
-    };
-    recent.into_iter().rev().collect()
+    ring.into_iter().rev().collect()
 }
 
 /// Compact JSON array for diagnostic export (newest-first).

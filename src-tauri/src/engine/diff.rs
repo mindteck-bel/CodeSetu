@@ -1,11 +1,57 @@
 use crate::engine::hash::{classify_kind, LARGE_TEXT_BYTES};
-use crate::engine::paths::safe_join;
+use crate::engine::paths::{is_symlink_or_reparse, safe_join};
 use crate::engine::types::{DiffHunk, FileDiff, FileKind};
 use similar::{ChangeTag, TextDiff};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 const MAX_DIFF_CHARS: usize = 400_000;
+
+enum ReadBounded {
+    Missing,
+    Text(String),
+    Large,
+    Binary(Option<String>),
+}
+
+fn inspect_side(path: &Path) -> Result<Option<u64>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Symlink or reparse point rejected: {}",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("Not a regular file: {}", path.display()));
+            }
+            Ok(Some(meta.len()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_bounded_utf8(path: &Path) -> ReadBounded {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReadBounded::Missing,
+        Err(e) => return ReadBounded::Binary(Some(e.to_string())),
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file.take(LARGE_TEXT_BYTES + 1).read_to_end(&mut buf) {
+        return ReadBounded::Binary(Some(e.to_string()));
+    }
+    if (buf.len() as u64) > LARGE_TEXT_BYTES {
+        return ReadBounded::Large;
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => ReadBounded::Text(s),
+        Err(_) => ReadBounded::Binary(None),
+    }
+}
 
 pub fn file_diff(this_pc: &Path, brought_over: &Path, rel: &str) -> FileDiff {
     let this_path = match safe_join(this_pc, rel) {
@@ -36,15 +82,41 @@ pub fn file_diff(this_pc: &Path, brought_over: &Path, rel: &str) -> FileDiff {
             };
         }
     };
-    let this_exists = this_path.exists();
-    let brought_exists = brought_path.exists();
 
-    let size = this_path
-        .metadata()
-        .map(|m| m.len())
-        .or_else(|_| brought_path.metadata().map(|m| m.len()))
-        .unwrap_or(0);
-    let kind_path = if this_path.exists() {
+    let this_size = match inspect_side(&this_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return FileDiff {
+                rel_path: rel.to_string(),
+                kind: FileKind::Binary,
+                this_exists: false,
+                brought_exists: false,
+                hunks: vec![],
+                truncated: false,
+                error: Some(e),
+            };
+        }
+    };
+    let brought_size = match inspect_side(&brought_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return FileDiff {
+                rel_path: rel.to_string(),
+                kind: FileKind::Binary,
+                this_exists: this_size.is_some(),
+                brought_exists: false,
+                hunks: vec![],
+                truncated: false,
+                error: Some(e),
+            };
+        }
+    };
+
+    let this_exists = this_size.is_some();
+    let brought_exists = brought_size.is_some();
+
+    let size = this_size.unwrap_or(0).max(brought_size.unwrap_or(0));
+    let kind_path = if this_exists {
         this_path.as_path()
     } else {
         brought_path.as_path()
@@ -64,9 +136,21 @@ pub fn file_diff(this_pc: &Path, brought_over: &Path, rel: &str) -> FileDiff {
     }
 
     let this_text = if this_exists {
-        match fs::read_to_string(&this_path) {
-            Ok(s) => s,
-            Err(e) => {
+        match read_bounded_utf8(&this_path) {
+            ReadBounded::Text(s) => s,
+            ReadBounded::Missing => String::new(),
+            ReadBounded::Large => {
+                return FileDiff {
+                    rel_path: rel.to_string(),
+                    kind: FileKind::Large,
+                    this_exists,
+                    brought_exists,
+                    hunks: vec![],
+                    truncated: false,
+                    error: None,
+                };
+            }
+            ReadBounded::Binary(err) => {
                 return FileDiff {
                     rel_path: rel.to_string(),
                     kind: FileKind::Binary,
@@ -74,7 +158,7 @@ pub fn file_diff(this_pc: &Path, brought_over: &Path, rel: &str) -> FileDiff {
                     brought_exists,
                     hunks: vec![],
                     truncated: false,
-                    error: Some(e.to_string()),
+                    error: err,
                 };
             }
         }
@@ -83,9 +167,21 @@ pub fn file_diff(this_pc: &Path, brought_over: &Path, rel: &str) -> FileDiff {
     };
 
     let brought_text = if brought_exists {
-        match fs::read_to_string(&brought_path) {
-            Ok(s) => s,
-            Err(e) => {
+        match read_bounded_utf8(&brought_path) {
+            ReadBounded::Text(s) => s,
+            ReadBounded::Missing => String::new(),
+            ReadBounded::Large => {
+                return FileDiff {
+                    rel_path: rel.to_string(),
+                    kind: FileKind::Large,
+                    this_exists,
+                    brought_exists,
+                    hunks: vec![],
+                    truncated: false,
+                    error: None,
+                };
+            }
+            ReadBounded::Binary(err) => {
                 return FileDiff {
                     rel_path: rel.to_string(),
                     kind: FileKind::Binary,
@@ -93,7 +189,7 @@ pub fn file_diff(this_pc: &Path, brought_over: &Path, rel: &str) -> FileDiff {
                     brought_exists,
                     hunks: vec![],
                     truncated: false,
-                    error: Some(e.to_string()),
+                    error: err,
                 };
             }
         }
@@ -165,4 +261,44 @@ fn truncate(s: &str) -> &str {
         end -= 1;
     }
     &s[..end.min(s.len())]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn detects_large_brought_file_when_local_missing() {
+        let dir = tempdir().unwrap();
+        let this_pc = dir.path().join("this");
+        let brought = dir.path().join("brought");
+        fs::create_dir_all(&this_pc).unwrap();
+        fs::create_dir_all(&brought).unwrap();
+        let big = vec![b'a'; (LARGE_TEXT_BYTES as usize) + 64];
+        fs::write(brought.join("huge.txt"), &big).unwrap();
+
+        let d = file_diff(&this_pc, &brought, "huge.txt");
+        assert!(matches!(d.kind, FileKind::Large));
+        assert!(!d.this_exists);
+        assert!(d.brought_exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_in_diff() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let this_pc = dir.path().join("this");
+        let brought = dir.path().join("brought");
+        fs::create_dir_all(&this_pc).unwrap();
+        fs::create_dir_all(&brought).unwrap();
+        let outside = dir.path().join("secret.txt");
+        fs::write(&outside, b"top-secret").unwrap();
+        symlink(&outside, this_pc.join("leak.txt")).unwrap();
+
+        let d = file_diff(&this_pc, &brought, "leak.txt");
+        assert!(d.error.is_some());
+        assert!(d.hunks.is_empty());
+    }
 }

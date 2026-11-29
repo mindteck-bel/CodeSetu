@@ -1,7 +1,8 @@
 //! Metadata-based content hash cache for incremental scans.
 
-use crate::engine::fsutil::write_atomic;
-use crate::engine::paths::codesetu_data_dir;
+use crate::engine::fsutil::write_atomic_private;
+use crate::engine::paths::{codesetu_data_dir, ensure_private_dir, is_symlink_or_reparse};
+use crate::engine::snapshot::canonicalize_key_bytes;
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ pub struct HashCache {
 
 fn cache_key(root: &Path) -> String {
     let mut h = Hasher::new();
-    h.update(root.to_string_lossy().as_bytes());
+    h.update(canonicalize_key_bytes(root).as_bytes());
     h.finalize().to_hex().to_string()
 }
 
@@ -57,14 +58,17 @@ pub fn load_cache(root: &Path) -> HashCache {
 pub fn save_cache(root: &Path, cache: &HashCache) -> Result<(), String> {
     let path = cache_path(root);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        ensure_private_dir(parent)?;
     }
     let raw = serde_json::to_string(cache).map_err(|e| e.to_string())?;
-    write_atomic(&path, raw.as_bytes())
+    write_atomic_private(&path, raw.as_bytes())
 }
 
 pub fn meta_of(path: &Path) -> Option<(u64, u64, u32)> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return None;
+    }
     let size = meta.len();
     let modified = meta.modified().ok()?;
     let dur = modified

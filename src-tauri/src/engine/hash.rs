@@ -1,3 +1,4 @@
+use crate::engine::paths::validate_existing_regular_file;
 use crate::engine::types::FileKind;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -27,10 +28,14 @@ pub fn classify_kind(path: &Path, size: u64) -> FileKind {
 }
 
 pub fn hash_file(path: &Path) -> Result<(String, u64), String> {
+    validate_existing_regular_file(path)?;
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
     let size = meta.len();
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = blake3::Hasher::new();

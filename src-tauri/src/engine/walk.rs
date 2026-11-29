@@ -1,10 +1,13 @@
 use crate::engine::hash::{classify_kind, hash_file};
 use crate::engine::hash_cache;
+use crate::engine::paths::{is_symlink_or_reparse, validate_existing_regular_file};
 use crate::engine::rules::SyncRules;
 use crate::engine::types::{FileEntry, TreeIndex};
 use jwalk::WalkDir;
 use parking_lot::Mutex;
 use rayon::prelude::*;
+use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -31,13 +34,15 @@ impl ScanProgress {
 }
 
 fn should_prune_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         "node_modules"
             | "dist"
             | "build"
             | "target"
             | ".git"
+            | ".codesetu"
             | "__pycache__"
             | ".venv"
             | "venv"
@@ -63,22 +68,22 @@ pub fn scan_tree(root: &Path, rules: &SyncRules, progress: &ScanProgress) -> Tre
     for entry in WalkDir::new(&root_buf)
         .follow_links(false)
         .skip_hidden(false)
-        .process_read_dir(|_depth, path, _state, children| {
+        .process_read_dir(|_depth, _path, _state, children| {
             children.retain(|dir_entry| {
                 if let Ok(e) = dir_entry {
+                    if e.file_type().is_symlink() {
+                        return false;
+                    }
                     if e.file_type().is_dir() {
                         let name = e.file_name().to_string_lossy();
                         if should_prune_dir_name(name.as_ref()) {
                             return false;
                         }
-                        // Also prune by relative path name segments for nested ignores
-                        let rel = e
-                            .path()
-                            .strip_prefix(path)
-                            .ok()
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default();
-                        let _ = rel;
+                        if let Ok(meta) = fs::symlink_metadata(e.path()) {
+                            if is_symlink_or_reparse(&meta) {
+                                return false;
+                            }
+                        }
                     }
                 }
                 true
@@ -91,15 +96,10 @@ pub fn scan_tree(root: &Path, rules: &SyncRules, progress: &ScanProgress) -> Tre
         let Ok(entry) = entry else {
             continue;
         };
+        if entry.file_type().is_symlink() {
+            continue;
+        }
         if entry.file_type().is_dir() {
-            // Double-check custom ignore dirs that weren't pruned by name.
-            let abs = entry.path();
-            if let Ok(rel) = abs.strip_prefix(root) {
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                if rules.should_skip_dir(&rel) {
-                    // jwalk has already descended; files under it are still filtered below.
-                }
-            }
             continue;
         }
         if !entry.file_type().is_file() {
@@ -147,6 +147,11 @@ pub fn scan_tree(root: &Path, rules: &SyncRules, progress: &ScanProgress) -> Tre
                 *cur = rel.clone();
             }
 
+            if let Err(e) = validate_existing_regular_file(abs) {
+                errors.lock().push(format!("{rel}: {e}"));
+                return None;
+            }
+
             {
                 let cache_guard = cache_for_workers.lock();
                 if let Some(hash) = hash_cache::lookup(&cache_guard, rel, abs) {
@@ -189,16 +194,22 @@ pub fn scan_tree(root: &Path, rules: &SyncRules, progress: &ScanProgress) -> Tre
         })
         .collect();
 
+    let mut index = TreeIndex::default();
+    index.errors = errors.into_inner();
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(hashed.len());
+    for item in hashed.into_iter().flatten() {
+        seen_keys.insert(item.0.clone());
+        index.files.insert(item.0, item.1);
+    }
+
     {
-        let guard = cache.lock();
+        let mut guard = cache.lock();
+        if !progress.cancel.load(Ordering::Relaxed) {
+            guard.entries.retain(|k, _| seen_keys.contains(k));
+        }
         let _ = hash_cache::save_cache(root, &guard);
     }
 
-    let mut index = TreeIndex::default();
-    index.errors = errors.into_inner();
-    for item in hashed.into_iter().flatten() {
-        index.files.insert(item.0, item.1);
-    }
     index
 }
 

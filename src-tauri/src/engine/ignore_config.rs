@@ -7,15 +7,26 @@
 //!
 //! Migration never overwrites an existing `codesetu.toml`.
 
-use crate::engine::fsutil::write_atomic;
-use crate::engine::paths::codesetu_data_dir;
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use crate::engine::fsutil::{write_atomic, write_atomic_private};
+use crate::engine::paths::{codesetu_data_dir, ensure_private_dir, is_symlink_or_reparse};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const IGNORE_CONFIG_VERSION: u32 = 1;
+pub const MAX_IMPORT_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_IGNORE_PATTERNS: usize = 500;
+pub const MAX_PATTERN_LEN: usize = 256;
+pub const MAX_CATEGORIES: usize = 32;
+
+fn ignore_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +176,7 @@ pub fn builtin_patterns() -> Vec<IgnorePattern> {
         ("**/.git/**", IgnoreCategory::Vcs),
         ("**/.svn/**", IgnoreCategory::Vcs),
         ("**/.hg/**", IgnoreCategory::Vcs),
+        ("**/.codesetu/**", IgnoreCategory::Vcs),
         ("**/node_modules/**", IgnoreCategory::Deps),
         ("**/.venv/**", IgnoreCategory::Deps),
         ("**/venv/**", IgnoreCategory::Deps),
@@ -213,10 +225,21 @@ pub fn validate_pattern(pattern: &str) -> Result<(), String> {
     if p.is_empty() {
         return Err("Pattern cannot be empty.".into());
     }
-    if p.contains('\0') {
+    if p.len() > MAX_PATTERN_LEN {
+        return Err(format!(
+            "Pattern exceeds maximum length of {MAX_PATTERN_LEN} characters."
+        ));
+    }
+    if p.starts_with('!') {
+        return Err("Negation patterns starting with '!' are not supported.".into());
+    }
+    if p.contains('\0') || p.chars().any(|c| c.is_control()) {
         return Err("Pattern contains invalid characters.".into());
     }
-    Glob::new(p).map_err(|e| format!("Invalid glob: {e}"))?;
+    GlobBuilder::new(p)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| format!("Invalid glob: {e}"))?;
     Ok(())
 }
 
@@ -235,12 +258,12 @@ pub fn load_global() -> IgnoreConfigFile {
 pub fn save_global(cfg: &IgnoreConfigFile) -> Result<(), String> {
     let path = global_config_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        ensure_private_dir(parent)?;
     }
     let mut out = cfg.clone();
     out.version = IGNORE_CONFIG_VERSION;
     let raw = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-    write_atomic(&path, raw.as_bytes())
+    write_atomic_private(&path, raw.as_bytes())
 }
 
 pub fn load_project(project_root: Option<&Path>) -> Option<IgnoreConfigFile> {
@@ -251,6 +274,12 @@ pub fn load_project(project_root: Option<&Path>) -> Option<IgnoreConfigFile> {
 }
 
 pub fn save_project(project_root: &Path, cfg: &IgnoreConfigFile) -> Result<(), String> {
+    let dot_dir = project_root.join(".codesetu");
+    if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
+        if is_symlink_or_reparse(&meta) {
+            return Err("Refusing to write into symlinked .codesetu directory.".into());
+        }
+    }
     let path = project_config_path(project_root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -377,7 +406,7 @@ pub fn effective_pattern_strings(cfg: &IgnoreConfigFile) -> Vec<String> {
 pub fn build_globset(patterns: &[String]) -> GlobSet {
     let mut builder = GlobSetBuilder::new();
     for p in patterns {
-        if let Ok(g) = Glob::new(p) {
+        if let Ok(g) = GlobBuilder::new(p).case_insensitive(true).build() {
             builder.add(g);
         }
     }
@@ -385,6 +414,7 @@ pub fn build_globset(patterns: &[String]) -> GlobSet {
 }
 
 pub fn export_config(project_root: Option<&Path>) -> Result<String, String> {
+    let _guard = ignore_lock().lock();
     let (cfg, _) = effective_config(project_root);
     serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())
 }
@@ -394,11 +424,28 @@ pub fn import_config(
     project_root: Option<&Path>,
     as_project: bool,
 ) -> Result<IgnoreRulesView, String> {
+    if json.len() > MAX_IMPORT_JSON_BYTES {
+        return Err(format!(
+            "Import payload is too large (max {} KB).",
+            MAX_IMPORT_JSON_BYTES / 1024
+        ));
+    }
     let mut cfg: IgnoreConfigFile = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if cfg.patterns.len() > MAX_IGNORE_PATTERNS {
+        return Err(format!(
+            "Import contains too many patterns (max {MAX_IGNORE_PATTERNS})."
+        ));
+    }
+    if cfg.category_enabled.len() > MAX_CATEGORIES {
+        return Err(format!(
+            "Import contains too many category entries (max {MAX_CATEGORIES})."
+        ));
+    }
     for p in &cfg.patterns {
         validate_pattern(&p.pattern)?;
     }
     cfg.version = IGNORE_CONFIG_VERSION;
+    let _guard = ignore_lock().lock();
     if as_project {
         let root = project_root.ok_or_else(|| "No project folder selected.".to_string())?;
         save_project(root, &cfg)?;
@@ -414,6 +461,7 @@ pub fn set_pattern_enabled(
     project_root: Option<&Path>,
     project_scope: bool,
 ) -> Result<IgnoreRulesView, String> {
+    let _guard = ignore_lock().lock();
     let mut cfg = if project_scope {
         load_project(project_root).unwrap_or_else(|| {
             let (eff, _) = effective_config(project_root);
@@ -458,11 +506,16 @@ pub fn set_category_enabled(
     project_root: Option<&Path>,
     project_scope: bool,
 ) -> Result<IgnoreRulesView, String> {
+    let _guard = ignore_lock().lock();
     let mut cfg = if project_scope {
         load_project(project_root).unwrap_or_default()
     } else {
         load_global()
     };
+    if cfg.category_enabled.len() >= MAX_CATEGORIES && !cfg.category_enabled.contains_key(category)
+    {
+        return Err("Maximum number of ignore categories reached.".into());
+    }
     cfg.category_enabled.insert(category.to_string(), enabled);
     if project_scope {
         let root = project_root.ok_or_else(|| "No project folder selected.".to_string())?;
@@ -479,11 +532,17 @@ pub fn add_custom_pattern(
     project_scope: bool,
 ) -> Result<IgnoreRulesView, String> {
     validate_pattern(pattern)?;
+    let _guard = ignore_lock().lock();
     let mut cfg = if project_scope {
         load_project(project_root).unwrap_or_default()
     } else {
         load_global()
     };
+    if cfg.patterns.len() >= MAX_IGNORE_PATTERNS {
+        return Err(format!(
+            "Maximum number of ignore patterns ({MAX_IGNORE_PATTERNS}) reached."
+        ));
+    }
     let id = format!("custom-{}", uuid::Uuid::new_v4());
     upsert_pattern(
         &mut cfg,
@@ -510,6 +569,7 @@ pub fn delete_pattern(
     project_root: Option<&Path>,
     project_scope: bool,
 ) -> Result<IgnoreRulesView, String> {
+    let _guard = ignore_lock().lock();
     let mut cfg = if project_scope {
         load_project(project_root).unwrap_or_default()
     } else {
@@ -546,6 +606,7 @@ pub fn update_pattern(
     project_scope: bool,
 ) -> Result<IgnoreRulesView, String> {
     validate_pattern(new_pattern)?;
+    let _guard = ignore_lock().lock();
     let mut cfg = if project_scope {
         load_project(project_root).unwrap_or_default()
     } else {
@@ -619,6 +680,36 @@ mod tests {
     #[test]
     fn validate_rejects_bad_glob() {
         assert!(validate_pattern("").is_err());
+        assert!(validate_pattern("!foo").is_err());
+        assert!(validate_pattern("foo\nbar").is_err());
+        assert!(validate_pattern(&"a".repeat(MAX_PATTERN_LEN + 1)).is_err());
         assert!(validate_pattern("**/ok/**").is_ok());
+    }
+
+    #[test]
+    fn import_rejects_oversized_and_too_many_patterns() {
+        let dir = tempdir().unwrap();
+        crate::engine::paths::with_test_data_dir(dir.path(), || {
+            let huge = " ".repeat(MAX_IMPORT_JSON_BYTES + 10);
+            assert!(import_config(&huge, None, false).is_err());
+
+            let patterns: Vec<IgnorePattern> = (0..=MAX_IGNORE_PATTERNS)
+                .map(|i| IgnorePattern {
+                    id: format!("p-{i}"),
+                    pattern: format!("**/f{i}.tmp"),
+                    category: IgnoreCategory::Custom,
+                    enabled: true,
+                    builtin: false,
+                    source: "user".into(),
+                })
+                .collect();
+            let cfg = IgnoreConfigFile {
+                version: IGNORE_CONFIG_VERSION,
+                category_enabled: default_category_flags(),
+                patterns,
+            };
+            let raw = serde_json::to_string(&cfg).unwrap();
+            assert!(import_config(&raw, None, false).is_err());
+        });
     }
 }

@@ -11,7 +11,7 @@ type Props = {
   applying: boolean;
   applyError: string | null;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: (deleteAck: string) => void;
 };
 
 export function ApplyConfirmModal({
@@ -120,7 +120,7 @@ export function ApplyConfirmModal({
               preview.destructive ? "btn destructive" : "btn primary"
             }
             disabled={!canConfirm}
-            onClick={onConfirm}
+            onClick={() => onConfirm(deleteAck)}
           >
             {applying
               ? "Applying…"

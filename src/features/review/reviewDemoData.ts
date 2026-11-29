@@ -58,8 +58,8 @@ export function buildReviewDemo(): { result: ScanResult; rows: FileRow[] } {
 
   const result: ScanResult = {
     sessionId: "demo-review-session",
-    thisPc: "C:/Users/naveen/projects/intranet",
-    broughtOver: "C:/Users/naveen/projects/internet",
+    thisPc: "C:/Projects/sample-intranet",
+    broughtOver: "C:/Projects/sample-internet",
     summary: {
       totalThis: 120,
       totalBrought: 118,

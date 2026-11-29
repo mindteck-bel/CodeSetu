@@ -62,7 +62,7 @@ function demoBootstrap(): {
   showConfirm?: boolean;
   preview?: ApplyPreview | null;
 } | null {
-  if (typeof window === "undefined") return null;
+  if (!import.meta.env.DEV || typeof window === "undefined") return null;
   const hash = window.location.hash;
   if (hash === "#result-ok-demo") {
     const demo = buildReviewDemo();
@@ -421,7 +421,7 @@ export default function App() {
     if (!sessionId) return;
     const only =
       selectedIds.size > 0 ? Array.from(selectedIds) : null;
-    if (sessionId.startsWith("demo-")) {
+    if (import.meta.env.DEV && sessionId.startsWith("demo-")) {
       setRows((prev) =>
         prev.map((r) => {
           const inScope = only
@@ -487,7 +487,7 @@ export default function App() {
     }
   };
 
-  const runApply = async (confirmDestructive: boolean) => {
+  const runApply = async (confirmDestructive: boolean, deleteAck?: string) => {
     if (!sessionId) return;
     setApplying(true);
     setApplyError(null);
@@ -496,6 +496,7 @@ export default function App() {
         sessionId,
         confirmDestructive,
         selectionIdsOrNull(),
+        deleteAck,
       );
       setApplyReport(report);
       setShowConfirm(false);
@@ -739,7 +740,7 @@ export default function App() {
           applying={applying}
           applyError={applyError}
           onCancel={() => setShowConfirm(false)}
-          onConfirm={() => runApply(true)}
+          onConfirm={(ack) => runApply(true, ack)}
         />
       )}
     </div>
