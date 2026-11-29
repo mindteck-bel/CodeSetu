@@ -30,7 +30,7 @@ export async function updateDecisions(
   sessionId: string,
   updates: [string, Decision][],
 ): Promise<void> {
-  if (sessionId.startsWith("demo-")) return;
+  if (import.meta.env.DEV && sessionId.startsWith("demo-")) return;
   return invoke("update_decisions", { sessionId, updates });
 }
 
@@ -39,7 +39,7 @@ export async function setAllNeedsYou(
   decision: Decision,
   onlyIds?: string[] | null,
 ): Promise<FileRow[]> {
-  if (sessionId.startsWith("demo-")) {
+  if (import.meta.env.DEV && sessionId.startsWith("demo-")) {
     return [];
   }
   return invoke("set_all_needs_you", {
@@ -53,7 +53,7 @@ export async function getApplyPreview(
   sessionId: string,
   onlyIds?: string[] | null,
 ): Promise<ApplyPreview> {
-  if (sessionId.startsWith("demo-")) {
+  if (import.meta.env.DEV && sessionId.startsWith("demo-")) {
     const n = onlyIds?.length ?? 0;
     return {
       creates: 0,
@@ -77,8 +77,9 @@ export async function executeApply(
   sessionId: string,
   confirmDestructive: boolean,
   onlyIds?: string[] | null,
+  deleteAck?: string | null,
 ): Promise<ApplyReport> {
-  if (sessionId.startsWith("demo-")) {
+  if (import.meta.env.DEV && sessionId.startsWith("demo-")) {
     const n = onlyIds?.length ?? 2;
     return {
       applied: n,
@@ -96,6 +97,7 @@ export async function executeApply(
     sessionId,
     confirmDestructive,
     onlyIds: onlyIds?.length ? onlyIds : null,
+    deleteAck: deleteAck?.trim() ? deleteAck.trim() : null,
   });
 }
 
@@ -111,7 +113,7 @@ export async function getFileDiff(
   sessionId: string,
   relPath: string,
 ): Promise<FileDiff> {
-  if (sessionId.startsWith("demo-")) {
+  if (import.meta.env.DEV && sessionId.startsWith("demo-")) {
     const { DEMO_DIFF } = await import("../features/review/reviewDemoData");
     return { ...DEMO_DIFF, relPath };
   }
@@ -120,6 +122,7 @@ export async function getFileDiff(
 
 function browserDemoShell(): boolean {
   return (
+    import.meta.env.DEV &&
     typeof window !== "undefined" &&
     !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
   );

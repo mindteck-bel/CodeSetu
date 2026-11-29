@@ -2,12 +2,16 @@
 //!
 //! Stored under the CodeSetu data directory. No cloud; no accounts.
 
-use crate::engine::paths::codesetu_data_dir;
+use crate::engine::fsutil::write_atomic_private;
+use crate::engine::paths::{codesetu_data_dir, ensure_private_dir, validate_safe_id};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::OnceLock;
 use uuid::Uuid;
+
+const MAX_PROFILES: usize = 100;
+const MAX_PATH_LEN: usize = 4096;
 
 fn profiles_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -54,13 +58,10 @@ fn load_unlocked() -> ProfilesFile {
 fn save_unlocked(file: &ProfilesFile) -> Result<(), String> {
     let path = profiles_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        ensure_private_dir(parent)?;
     }
     let raw = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, raw.as_bytes()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    Ok(())
+    write_atomic_private(&path, raw.as_bytes())
 }
 
 pub fn list_profiles() -> Vec<ProjectProfile> {
@@ -82,11 +83,19 @@ pub fn save_profile(
     if name.is_empty() {
         return Err("Profile name cannot be empty.".into());
     }
-    if name.len() > 80 {
+    if name.chars().count() > 80 {
         return Err("Profile name is too long (max 80 characters).".into());
     }
     if this_pc.trim().is_empty() || brought_over.trim().is_empty() {
         return Err("Both folders are required to save a profile.".into());
+    }
+    if this_pc.len() > MAX_PATH_LEN || brought_over.len() > MAX_PATH_LEN {
+        return Err(format!(
+            "Folder path exceeds maximum length ({MAX_PATH_LEN} bytes)."
+        ));
+    }
+    if let Some(ref id) = replace_id {
+        validate_safe_id(id)?;
     }
     let mode = match mode.as_str() {
         "airgap" | "flexible" => mode,
@@ -104,6 +113,11 @@ pub fn save_profile(
             existing.updated_at = now.clone();
             existing.clone()
         } else {
+            if file.profiles.len() >= MAX_PROFILES {
+                return Err(format!(
+                    "Maximum number of profiles ({MAX_PROFILES}) reached."
+                ));
+            }
             let p = ProjectProfile {
                 id,
                 name: name.clone(),
@@ -128,6 +142,11 @@ pub fn save_profile(
             existing.updated_at = now.clone();
             existing.clone()
         } else {
+            if file.profiles.len() >= MAX_PROFILES {
+                return Err(format!(
+                    "Maximum number of profiles ({MAX_PROFILES}) reached."
+                ));
+            }
             let p = ProjectProfile {
                 id: Uuid::new_v4().to_string(),
                 name: name.clone(),

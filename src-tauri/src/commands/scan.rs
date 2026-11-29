@@ -1,16 +1,29 @@
-use crate::commands::folders::validate_folder;
+use crate::commands::folders::validate_folder_path;
 use crate::engine::{
     classify, diag, load_snapshot, recover_incomplete, save_snapshot, scan_tree, ProgressEvent,
     ScanProgress, ScanResult, SyncRules,
 };
 use crate::session::{AppState, SessionData};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
+
+/// Reject identical, aliased, or ancestor/descendant nested folder pairs (SEC-12).
+pub(crate) fn ensure_disjoint_roots(this_canon: &Path, brought_canon: &Path) -> Result<(), String> {
+    if this_canon == brought_canon {
+        return Err("The two folders must be different.".into());
+    }
+    if this_canon.starts_with(brought_canon) || brought_canon.starts_with(this_canon) {
+        return Err(
+            "Folders cannot be nested inside each other. Choose two separate directories.".into(),
+        );
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub fn cancel_scan(session_id: String, state: State<AppState>) -> Result<(), String> {
@@ -27,17 +40,21 @@ pub async fn start_scan(
     brought_over: String,
     state: State<'_, AppState>,
 ) -> Result<ScanResult, String> {
-    let this_path = PathBuf::from(&this_pc);
-    let brought_path = PathBuf::from(&brought_over);
+    let this_path = PathBuf::from(this_pc.trim());
+    let brought_path = PathBuf::from(brought_over.trim());
 
-    if this_path == brought_path {
-        return Err("The two folders must be different.".into());
+    let this_canon = validate_folder_path(&this_path)?;
+    let brought_canon = validate_folder_path(&brought_path)?;
+    ensure_disjoint_roots(&this_canon, &brought_canon)?;
+
+    // Recover any crashed applies before scanning, serialized with apply/undo (SEC-06).
+    {
+        let _guard = state.apply_lock.try_lock().ok_or_else(|| {
+            "An apply or undo is currently in progress. Wait for it to finish before scanning."
+                .to_string()
+        })?;
+        let _ = recover_incomplete();
     }
-    validate_folder(this_pc.clone())?;
-    validate_folder(brought_over.clone())?;
-
-    // Recover any crashed applies before scanning.
-    let _ = recover_incomplete();
 
     let session_id = Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -229,10 +246,12 @@ pub async fn start_scan(
     .map_err(|e| format!("Scan worker failed: {e}"))?;
 
     let _ = ticker.await;
+    // Always remove the cancellation token once the scan task finishes (SEC-11).
+    state.cancel.lock().remove(&session_id);
 
     let (result, this_path, brought_path, rows, first_sync) = scan_result?;
 
-    state.sessions.lock().insert(
+    state.insert_session(
         result.session_id.clone(),
         SessionData {
             this_pc: this_path,
@@ -244,4 +263,30 @@ pub async fn start_scan(
     );
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn rejects_identical_and_nested_roots() {
+        let dir = tempdir().unwrap();
+        let parent = dir.path().join("project");
+        let child = parent.join("sub");
+        let sibling = dir.path().join("other");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        let p_c = fs::canonicalize(&parent).unwrap();
+        let c_c = fs::canonicalize(&child).unwrap();
+        let s_c = fs::canonicalize(&sibling).unwrap();
+
+        assert!(ensure_disjoint_roots(&p_c, &p_c).is_err());
+        assert!(ensure_disjoint_roots(&p_c, &c_c).is_err());
+        assert!(ensure_disjoint_roots(&c_c, &p_c).is_err());
+        assert!(ensure_disjoint_roots(&p_c, &s_c).is_ok());
+    }
 }

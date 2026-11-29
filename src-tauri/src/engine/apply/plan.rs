@@ -1,22 +1,24 @@
 //! Journal-first apply loop (recoverable batch, not multi-file atomic).
 
 use super::journal::{
-    backup_dir, committed_path, inprogress_path, journal_dir, persist_journal, Journal,
-    JournalEntry, JournalStatus,
+    backup_dir, committed_path, inprogress_path, journal_dir, persist_journal,
+    prune_old_journals_and_backups, Journal, JournalEntry, JournalStatus,
 };
 use super::ops::{backup_and_remove, copy_atomic};
 use super::preview::preview_apply;
 use super::report::ApplyReport;
 use crate::engine::diag;
-use crate::engine::fsutil::write_atomic;
+use crate::engine::fsutil::{replace_file, write_atomic_private, ProcessLock};
 use crate::engine::hash::hash_file;
-use crate::engine::paths::{normalize_rel_path, safe_join};
+use crate::engine::paths::{ensure_private_dir, normalize_rel_path, safe_join, validate_safe_id};
 use crate::engine::snapshot::{save_snapshot, save_snapshot_to, Snapshot};
 use crate::engine::types::{ChangeClass, Decision, FileRow};
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+const MAX_RETAINED_JOURNALS: usize = 20;
 
 pub fn apply_plan(
     this_pc: &Path,
@@ -28,6 +30,9 @@ pub fn apply_plan(
     confirmed_destructive: bool,
     only_ids: Option<&[String]>,
 ) -> Result<ApplyReport, String> {
+    validate_safe_id(session_id)?;
+    let _proc_lock = ProcessLock::try_acquire()?;
+
     let first_sync = snapshot.generation == 0 && snapshot.files.is_empty();
     let preview = preview_apply(rows, first_sync, only_ids);
     let id_filter: Option<HashSet<&str>> =
@@ -79,9 +84,9 @@ pub fn apply_plan(
     };
 
     let backups = backup_dir(session_id);
-    fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+    ensure_private_dir(&backups)?;
     let jdir = journal_dir();
-    fs::create_dir_all(&jdir).map_err(|e| e.to_string())?;
+    ensure_private_dir(&jdir)?;
 
     // Pre-apply snapshot backup (for undo + crash recovery).
     let pre_snap_path = backups.join("pre-apply-snapshot.json");
@@ -155,6 +160,28 @@ pub fn apply_plan(
                     continue;
                 }
             };
+            // Revalidate local file hash before deletion so post-scan edits are never lost.
+            if fs::symlink_metadata(&dest).is_ok() {
+                if let Some(expected) = &row.this_hash {
+                    match hash_file(&dest) {
+                        Ok((actual, _)) if &actual == expected => {}
+                        Ok((actual, _)) => {
+                            report.failed += 1;
+                            report.failures.push(format!(
+                                "{rel}: local file changed since scan (expected {expected}, got {actual}) — skipped delete"
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report
+                                .failures
+                                .push(format!("{rel}: local revalidate before delete failed: {e}"));
+                            continue;
+                        }
+                    }
+                }
+            }
             match backup_and_remove(&dest, &backups, &rel) {
                 Ok(backup) => {
                     journal.entries.push(JournalEntry {
@@ -196,7 +223,7 @@ pub fn apply_plan(
             }
         };
 
-        // Revalidate source hash before write (TOCTOU).
+        // Revalidate source hash before write (TOCTOU — also re-checked during stream copy).
         if let Some(expected) = &row.brought_hash {
             match hash_file(&src) {
                 Ok((actual, _)) if &actual == expected => {}
@@ -217,8 +244,8 @@ pub fn apply_plan(
             }
         }
 
-        // If overwriting, revalidate dest hasn't drifted from scan (no silent overwrite of user edits).
-        if dest.exists() {
+        // If dest exists on disk, revalidate it hasn't drifted OR appeared since scan.
+        if fs::symlink_metadata(&dest).is_ok() {
             if let Some(expected) = &row.this_hash {
                 match hash_file(&dest) {
                     Ok((actual, _)) if &actual == expected => {}
@@ -237,6 +264,12 @@ pub fn apply_plan(
                         continue;
                     }
                 }
+            } else {
+                report.failed += 1;
+                report.failures.push(format!(
+                    "{rel}: local file appeared since scan — skipped to avoid overwrite"
+                ));
+                continue;
             }
         }
 
@@ -259,6 +292,28 @@ pub fn apply_plan(
                     continue;
                 }
             };
+            // Revalidate moved source hash before removing it.
+            if fs::symlink_metadata(&old).is_ok() {
+                if let Some(expected) = &row.brought_hash {
+                    match hash_file(&old) {
+                        Ok((actual, _)) if &actual == expected => {}
+                        Ok((actual, _)) => {
+                            report.failed += 1;
+                            report.failures.push(format!(
+                                "{from_norm}: move-source changed since scan (expected {expected}, got {actual}) — skipped"
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report
+                                .failures
+                                .push(format!("{from_norm}: move-source revalidate failed: {e}"));
+                            continue;
+                        }
+                    }
+                }
+            }
             match backup_and_remove(&old, &backups, &from_norm) {
                 Ok(backup) => {
                     moved_from = Some(from_norm.clone());
@@ -275,7 +330,7 @@ pub fn apply_plan(
             }
         }
 
-        match copy_atomic(&src, &dest, &backups, &rel) {
+        match copy_atomic(&src, &dest, &backups, &rel, row.brought_hash.as_deref()) {
             Ok((backup, new_hash)) => {
                 journal.entries.push(JournalEntry {
                     rel_path: rel.clone(),
@@ -301,7 +356,7 @@ pub fn apply_plan(
                     (row.moved_from.as_ref(), moved_from_backup.as_ref())
                 {
                     if let Ok(old) = safe_join(this_pc, from_rel) {
-                        let _ = fs::copy(bpath, old);
+                        let _ = replace_file(Path::new(bpath), &old);
                     }
                 }
                 report.failed += 1;
@@ -323,7 +378,8 @@ pub fn apply_plan(
     persist_journal(&journal, &cpath)?;
     let _ = fs::remove_file(&ipath);
     let latest = journal_dir().join("latest.txt");
-    write_atomic(&latest, session_id.as_bytes())?;
+    write_atomic_private(&latest, session_id.as_bytes())?;
+    prune_old_journals_and_backups(MAX_RETAINED_JOURNALS, Some(session_id));
     report.journal_id = Some(session_id.to_string());
     let _ = snapshot;
     // Plain local-folder summary — never Git push/pull language.

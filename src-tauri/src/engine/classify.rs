@@ -1,7 +1,7 @@
 use crate::engine::types::*;
 use crate::engine::Snapshot;
 use crate::engine::SyncRules;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Completeness threshold: if brought tree has fewer than this fraction of the
@@ -23,6 +23,24 @@ pub fn classify(
     rules: &SyncRules,
     snapshot: &Snapshot,
     session_id: &str,
+) -> (Vec<FileRow>, ScanSummary, ClassifyExtras) {
+    classify_with_case_sensitivity(
+        this_tree,
+        brought_tree,
+        rules,
+        snapshot,
+        session_id,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+pub(crate) fn classify_with_case_sensitivity(
+    this_tree: &TreeIndex,
+    brought_tree: &TreeIndex,
+    rules: &SyncRules,
+    snapshot: &Snapshot,
+    session_id: &str,
+    case_insensitive_fs: bool,
 ) -> (Vec<FileRow>, ScanSummary, ClassifyExtras) {
     let mut summary = ScanSummary {
         total_this: this_tree.files.len() as u64,
@@ -53,6 +71,29 @@ pub fn classify(
         .collect();
     all_paths.sort();
     all_paths.dedup();
+
+    // On case-insensitive filesystems (Windows / macOS), paths differing only in
+    // letter casing collide on disk. Flag them as NeedsYou conflicts rather than
+    // allowing silent overwrite/delete pairs (SEC-04).
+    let case_collisions: HashSet<String> = if case_insensitive_fs {
+        let mut by_lower: HashMap<String, Vec<String>> = HashMap::new();
+        for p in &all_paths {
+            if rules.zone(p) == PathZone::Ignored {
+                continue;
+            }
+            by_lower
+                .entry(p.to_ascii_lowercase())
+                .or_default()
+                .push(p.clone());
+        }
+        by_lower
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .flatten()
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     for rel in all_paths {
         let zone = rules.zone(&rel);
@@ -118,6 +159,27 @@ pub fn classify(
             }
             PathZone::Ignored => continue,
             PathZone::Shared => {}
+        }
+
+        if case_collisions.contains(&rel) {
+            summary.needs_you += 1;
+            let mut file_row = row(
+                session_id,
+                &rel,
+                &group,
+                ChangeClass::NeedsYou,
+                Decision::Skip,
+                zone,
+                this_f,
+                brought_f,
+                None,
+            );
+            file_row.error = Some(
+                "Case-only path collision on a case-insensitive filesystem — resolve manually."
+                    .into(),
+            );
+            rows.push(file_row);
+            continue;
         }
 
         match (this_f, brought_f) {
@@ -543,6 +605,31 @@ mod tests {
             let (rows, summary, _) = classify(&this_tree, &brought, &rules, &snap, "s1");
             assert_eq!(summary.deleted_brought, 0);
             assert_eq!(rows[0].class, ChangeClass::Keep);
+        });
+    }
+
+    #[test]
+    fn case_collision_flagged_as_needs_you_on_case_insensitive_fs() {
+        let dir = tempdir().unwrap();
+        crate::engine::paths::with_test_data_dir(&dir.path().join("data"), || {
+            let this_tree = TreeIndex::default();
+            let mut brought = TreeIndex::default();
+            let e1 = entry(dir.path(), "src/Foo.ts", b"one");
+            let e2 = entry(dir.path(), "src/foo.ts", b"two");
+            brought.files.insert("src/Foo.ts".into(), e1);
+            brought.files.insert("src/foo.ts".into(), e2);
+            let snap = Snapshot::default();
+            let rules = SyncRules::load(dir.path());
+            let (rows, summary, _) =
+                classify_with_case_sensitivity(&this_tree, &brought, &rules, &snap, "s1", true);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(summary.needs_you, 2);
+            assert_eq!(summary.bring_in, 0);
+            for r in &rows {
+                assert_eq!(r.class, ChangeClass::NeedsYou);
+                assert_eq!(r.decision, Decision::Skip);
+                assert!(r.error.as_deref().unwrap_or("").contains("Case-only"));
+            }
         });
     }
 }

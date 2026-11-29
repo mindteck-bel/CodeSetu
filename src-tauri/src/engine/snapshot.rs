@@ -1,5 +1,5 @@
-use crate::engine::fsutil::write_atomic;
-use crate::engine::paths::codesetu_data_dir;
+use crate::engine::fsutil::write_atomic_private;
+use crate::engine::paths::{codesetu_data_dir, ensure_private_dir};
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -34,14 +34,22 @@ pub fn snapshot_key(this_pc: &Path, brought_over: &Path) -> String {
     h.finalize().to_hex().to_string()
 }
 
-fn canonicalize_key_bytes(path: &Path) -> String {
+pub(crate) fn canonicalize_key_bytes(path: &Path) -> String {
     let display = path
         .canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .trim_end_matches(['/', '\\'])
         .to_string();
-    display.replace('\\', "/").to_ascii_lowercase()
+    let normalized = display.replace('\\', "/");
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        normalized
+    }
 }
 
 pub fn snapshot_dir() -> PathBuf {
@@ -70,16 +78,16 @@ pub fn save_snapshot(snapshot: &Snapshot) -> Result<(), String> {
         Path::new(&snapshot.brought_over),
     );
     let dir = snapshot_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    ensure_private_dir(&dir)?;
     let path = snapshot_path(&key);
     let json = serde_json::to_string_pretty(snapshot).map_err(|e| e.to_string())?;
-    write_atomic(&path, json.as_bytes())
+    write_atomic_private(&path, json.as_bytes())
 }
 
 /// Persist a snapshot blob to an arbitrary path (used for pre-apply backup in journal).
 pub fn save_snapshot_to(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
     let json = serde_json::to_string_pretty(snapshot).map_err(|e| e.to_string())?;
-    write_atomic(path, json.as_bytes())
+    write_atomic_private(path, json.as_bytes())
 }
 
 pub fn load_snapshot_from(path: &Path) -> Result<Snapshot, String> {
@@ -129,5 +137,18 @@ mod tests {
         let k1 = canonicalize_key_bytes(&a);
         let k2 = canonicalize_key_bytes(&with);
         assert_eq!(k1, k2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_snapshot_key_preserves_case() {
+        let dir = tempdir().unwrap();
+        let upper = dir.path().join("Proj");
+        let lower = dir.path().join("proj");
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&lower).unwrap();
+        let k1 = canonicalize_key_bytes(&upper);
+        let k2 = canonicalize_key_bytes(&lower);
+        assert_ne!(k1, k2);
     }
 }
